@@ -1,0 +1,429 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Video Call App</title>
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+            max-width: 800px;
+            margin: 50px auto;
+            padding: 20px;
+        }
+
+        .container {
+            border: 2px solid #333;
+            padding: 20px;
+            border-radius: 10px;
+        }
+
+        input, button {
+            padding: 10px;
+            margin: 5px;
+            font-size: 16px;
+        }
+
+        button {
+            background-color: #4CAF50;
+            color: white;
+            border: none;
+            cursor: pointer;
+            border-radius: 5px;
+        }
+
+        button:hover {
+            background-color: #45a049;
+        }
+
+        button:disabled {
+            background-color: #ccc;
+            cursor: not-allowed;
+        }
+
+        .video-container {
+            display: flex;
+            gap: 20px;
+            margin-top: 20px;
+        }
+
+        video {
+            width: 45%;
+            background-color: #000;
+            border-radius: 10px;
+        }
+
+        .status {
+            padding: 10px;
+            margin: 10px 0;
+            background-color: #e7f3ff;
+            border-left: 4px solid #2196F3;
+            border-radius: 5px;
+        }
+
+        .error {
+            background-color: #ffe7e7;
+            border-left-color: #f44336;
+        }
+
+        .success {
+            background-color: #e7ffe7;
+            border-left-color: #4CAF50;
+        }
+
+        #hangupBtn {
+            background-color: #f44336;
+        }
+
+        #hangupBtn:hover {
+            background-color: #da190b;
+        }
+
+        .section {
+            display: none;
+        }
+
+        .section.active {
+            display: block;
+        }
+    </style>
+</head>
+<body>
+<div class="container">
+    <h1>📞 Simple Video Call App</h1>
+
+    <!-- Step 1: Register -->
+    <div id="registerSection" class="section active">
+        <h3>Step 1: Register</h3>
+        <input type="text" id="username" placeholder="Enter your username">
+        <button onclick="register()">Connect</button>
+    </div>
+
+    <!-- Step 2: Call Someone -->
+    <div id="callSection" class="section">
+        <h3>Step 2: Call Someone</h3>
+        <p id="loggedInAs"></p>
+        <input type="text" id="callTo" placeholder="Enter username to call">
+        <button onclick="initiateCall()">📞 Call</button>
+        <button id="hangupBtn" onclick="hangup()" style="display:none;">❌ Hang Up</button>
+    </div>
+
+    <!-- Status Messages -->
+    <div id="status" class="status" style="display:none;"></div>
+
+    <!-- Step 3: Video Call -->
+    <div class="video-container" id="videoSection" style="display:none;">
+        <div>
+            <h4>Your Video</h4>
+            <video id="localVideo" autoplay muted playsinline></video>
+        </div>
+        <div>
+            <h4>Remote Video</h4>
+            <video id="remoteVideo" autoplay playsinline></video>
+        </div>
+    </div>
+</div>
+
+<script>
+    // Configuration
+    const SIGNALING_SERVER = 'ws://192.168.1.255:8090/signaling';
+    const STUN_SERVER = { urls: 'stun:stun.l.google.com:19302' };
+
+    // Global variables
+    let ws;
+    let pc;
+    let localStream;
+    let myUsername;
+    let remoteUsername;
+
+    // UI Elements
+    const localVideo = document.getElementById('localVideo');
+    const remoteVideo = document.getElementById('remoteVideo');
+    const hangupBtn = document.getElementById('hangupBtn');
+
+    // Register with signaling server
+    function register() {
+        myUsername = document.getElementById('username').value.trim();
+
+        if (!myUsername) {
+            showStatus('Please enter a username', 'error');
+            return;
+        }
+
+        // Connect to WebSocket
+        ws = new WebSocket(SIGNALING_SERVER);
+
+        ws.onopen = () => {
+            ws.send(JSON.stringify({
+                type: 'REGISTER',
+                username: myUsername
+            }));
+        };
+
+        ws.onmessage = handleSignalingMessage;
+
+        ws.onerror = (error) => {
+            showStatus('Connection error! Is server running?', 'error');
+        };
+
+        ws.onclose = () => {
+            showStatus('Disconnected from server', 'error');
+        };
+    }
+
+    // Handle messages from signaling server
+    function handleSignalingMessage(event) {
+        const msg = JSON.parse(event.data);
+
+        switch (msg.type) {
+            case 'REGISTER_SUCCESS':
+                showStatus(`✅ Successfully connected as "${msg.username}"`, 'success');
+                document.getElementById('loggedInAs').textContent = `Logged in as: ${msg.username}`;
+
+                // Show call section
+                document.getElementById('registerSection').classList.remove('active');
+                document.getElementById('callSection').classList.add('active');
+                break;
+
+            case 'INCOMING_CALL':
+                handleIncomingCall(msg);
+                break;
+
+            case 'CALL_ACCEPTED':
+                handleCallAccepted(msg);
+                break;
+
+            case 'ICE_CANDIDATE':
+                handleIceCandidate(msg);
+                break;
+
+            case 'HANGUP':
+                handleHangup();
+                break;
+
+            case 'CALL_REJECTED':
+                showStatus(`${msg.from} rejected your call`, 'error');
+                closeCall();
+                break;
+
+            case 'ERROR':
+                showStatus('Error: ' + msg.message, 'error');
+                break;
+        }
+    }
+
+    // Initiate call
+    async function initiateCall() {
+        remoteUsername = document.getElementById('callTo').value.trim();
+
+        if (!remoteUsername) {
+            showStatus('Please enter a username to call', 'error');
+            return;
+        }
+
+        if (remoteUsername === myUsername) {
+            showStatus('You cannot call yourself!', 'error');
+            return;
+        }
+
+        showStatus(`📞 Calling ${remoteUsername}...`, '');
+
+        // Get local video/audio
+        try {
+            localStream = await navigator.mediaDevices.getUserMedia({
+                video: true,
+                audio: true
+            });
+            localVideo.srcObject = localStream;
+            document.getElementById('videoSection').style.display = 'flex';
+        } catch (error) {
+            showStatus('Cannot access camera/microphone! Please allow permissions.', 'error');
+            return;
+        }
+
+        // Create peer connection
+        createPeerConnection();
+
+        // Add local stream to peer connection
+        localStream.getTracks().forEach(track => {
+            pc.addTrack(track, localStream);
+        });
+
+        // Create offer
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+
+        // Send offer via signaling server
+        ws.send(JSON.stringify({
+            type: 'CALL',
+            from: myUsername,
+            to: remoteUsername,
+            offer: {
+                sdp: offer.sdp,
+                type: offer.type
+            }
+        }));
+
+        hangupBtn.style.display = 'inline-block';
+    }
+
+    // Handle incoming call
+    async function handleIncomingCall(msg) {
+        if (pc) {
+            // Already in a call, reject
+            ws.send(JSON.stringify({
+                type: 'REJECT',
+                from: myUsername,
+                to: msg.from
+            }));
+            return;
+        }
+
+        remoteUsername = msg.from;
+
+        const accept = confirm(`📞 Incoming call from "${msg.from}". Accept?`);
+
+        if (!accept) {
+            ws.send(JSON.stringify({
+                type: 'REJECT',
+                from: myUsername,
+                to: msg.from
+            }));
+            return;
+        }
+
+        showStatus(`📞 Accepting call from ${msg.from}...`, '');
+
+        // Get local video/audio
+        try {
+            localStream = await navigator.mediaDevices.getUserMedia({
+                video: true,
+                audio: true
+            });
+            localVideo.srcObject = localStream;
+            document.getElementById('videoSection').style.display = 'flex';
+        } catch (error) {
+            showStatus('Cannot access camera/microphone!', 'error');
+            return;
+        }
+
+        // Create peer connection
+        createPeerConnection();
+
+        // Add local stream
+        localStream.getTracks().forEach(track => {
+            pc.addTrack(track, localStream);
+        });
+
+        // Set remote description (offer)
+        await pc.setRemoteDescription(new RTCSessionDescription(msg.offer));
+
+        // Create answer
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+
+        // Send answer
+        ws.send(JSON.stringify({
+            type: 'ANSWER',
+            from: myUsername,
+            to: msg.from,
+            answer: {
+                sdp: answer.sdp,
+                type: answer.type
+            }
+        }));
+
+        hangupBtn.style.display = 'inline-block';
+    }
+
+    // Handle call accepted
+    async function handleCallAccepted(msg) {
+        showStatus(`✅ ${msg.from} accepted the call!`, 'success');
+        await pc.setRemoteDescription(new RTCSessionDescription(msg.answer));
+    }
+
+    // Handle ICE candidate
+    async function handleIceCandidate(msg) {
+        if (pc && msg.candidate) {
+            await pc.addIceCandidate(new RTCIceCandidate(msg.candidate));
+        }
+    }
+
+    // Create WebRTC peer connection
+    function createPeerConnection() {
+        pc = new RTCPeerConnection({ iceServers: [STUN_SERVER] });
+
+        pc.onicecandidate = (event) => {
+            if (event.candidate) {
+                ws.send(JSON.stringify({
+                    type: 'ICE_CANDIDATE',
+                    from: myUsername,
+                    to: remoteUsername,
+                    candidate: event.candidate
+                }));
+            }
+        };
+
+        pc.ontrack = (event) => {
+            remoteVideo.srcObject = event.streams[0];
+            showStatus('🎥 Call connected!', 'success');
+        };
+
+        pc.onconnectionstatechange = () => {
+            console.log('Connection state:', pc.connectionState);
+        };
+    }
+
+    // Hang up call
+    function hangup() {
+        if (remoteUsername) {
+            ws.send(JSON.stringify({
+                type: 'HANGUP',
+                from: myUsername,
+                to: remoteUsername
+            }));
+        }
+        closeCall();
+    }
+
+    // Handle hangup from remote
+    function handleHangup() {
+        showStatus('Call ended', '');
+        closeCall();
+    }
+
+    // Close call and cleanup
+    function closeCall() {
+        if (pc) {
+            pc.close();
+            pc = null;
+        }
+
+        if (localStream) {
+            localStream.getTracks().forEach(track => track.stop());
+            localStream = null;
+        }
+
+        localVideo.srcObject = null;
+        remoteVideo.srcObject = null;
+
+        document.getElementById('videoSection').style.display = 'none';
+        hangupBtn.style.display = 'none';
+
+        remoteUsername = null;
+    }
+
+    // Show status message
+    function showStatus(message, type) {
+        const statusDiv = document.getElementById('status');
+        statusDiv.textContent = message;
+        statusDiv.className = 'status ' + type;
+        statusDiv.style.display = 'block';
+
+        if (type === 'success') {
+            setTimeout(() => {
+                statusDiv.style.display = 'none';
+            }, 3000);
+        }
+    }
+</script>
+</body>
+</html>
